@@ -1,0 +1,94 @@
+"""
+Search eBay Browse API for baseball/football card keywords and flag items
+whose assigned category ID is NOT in the common sports-card category list.
+
+Requirements:
+  pip install requests
+  Set CLIENT_ID and CLIENT_SECRET to your eBay app credentials.
+
+Notes:
+  - Uses Browse API item_summary search with pagination (offset).
+  - Flags items where primaryCategory.categoryId not in COMMON_CATEGORY_IDS.
+  - Respect eBay ToS and rate limits for production use.
+"""
+
+import requests
+import time
+
+# ---------- CONFIG ----------
+CLIENT_ID = "YOUR_CLIENT_ID"
+CLIENT_SECRET = "YOUR_CLIENT_SECRET"
+OAUTH_URL = "https://api.ebay.com/identity/v1/oauth2/token"
+BROWSE_SEARCH = "https://api.ebay.com/buy/browse/v1/item_summary/search"
+
+PAGE_LIMIT = 50           # items per API call
+MAX_ITEMS_PER_KEYWORD = 500
+SLEEP_BETWEEN_CALLS = 0.2
+
+# **Common sports-card category IDs to treat as "expected"**
+# Baseball: 213, Football: 212, Serial-numbered baseball cards example: 261328
+COMMON_CATEGORY_IDS = {"213", "212", "261328"}
+
+KEYWORDS = ["baseball card", "football card"]
+
+# ---------- Helpers ----------
+def get_app_token():
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    data = {"grant_type": "client_credentials", "scope": "https://api.ebay.com/oauth/api_scope"}
+    resp = requests.post(OAUTH_URL, headers=headers, data=data, auth=(CLIENT_ID, CLIENT_SECRET))
+    resp.raise_for_status()
+    return resp.json()["access_token"]
+
+def search_items(token, q, limit=PAGE_LIMIT, offset=0):
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    params = {"q": q, "limit": limit, "offset": offset}
+    resp = requests.get(BROWSE_SEARCH, headers=headers, params=params)
+    resp.raise_for_status()
+    return resp.json()
+
+def get_category_id(item):
+    # primaryCategory may contain categoryId; fallback to categoryPath (not numeric)
+    primary = item.get("primaryCategory") or {}
+    cat_id = primary.get("categoryId")
+    if cat_id:
+        return str(cat_id)
+    # fallback: try to parse categoryPath for numeric id (rare)
+    return None
+
+# ---------- Main flow ----------
+def find_miscategorized(token):
+    flagged = []
+    for kw in KEYWORDS:
+        offset = 0
+        fetched = 0
+        while fetched < MAX_ITEMS_PER_KEYWORD:
+            resp = search_items(token, kw, limit=PAGE_LIMIT, offset=offset)
+            items = resp.get("itemSummaries", [])
+            if not items:
+                break
+            for it in items:
+                fetched += 1
+                cat_id = get_category_id(it)
+                title = it.get("title", "")
+                url = it.get("itemWebUrl")
+                # Flag when category id exists and is NOT in the expected set
+                if cat_id and cat_id not in COMMON_CATEGORY_IDS:
+                    flagged.append({
+                        "keyword": kw,
+                        "itemId": it.get("itemId"),
+                        "title": title,
+                        "assigned_category_id": cat_id,
+                        "url": url
+                    })
+                if fetched >= MAX_ITEMS_PER_KEYWORD:
+                    break
+            offset += len(items)
+            time.sleep(SLEEP_BETWEEN_CALLS)
+    return flagged
+
+if __name__ == "__main__":
+    token = get_app_token()
+    results = find_miscategorized(token)
+    print(f"Flagged {len(results)} likely miscategorized items:")
+    for r in results[:200]:
+        print(f"{r['keyword']}: {r['title']} -> category {r['assigned_category_id']} | {r['url']}")
